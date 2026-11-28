@@ -273,6 +273,12 @@ local function barFollowKeyboard(kb, show)
     if IME and not external_sink then
         IME.imebar_inline_code = (show and bar._shown == true) or false
     end
+    -- Sink hosts (e.g. aipanel) draw their own strip: notify them whether
+    -- pinyin candidates are active (show already encodes the layout gate).
+    -- English layout / closed keyboard -> false -> host collapses the strip.
+    if external_sink and type(external_sink.setActive) == "function" then
+        guarded(function() external_sink.setActive(show and true or false) end)
+    end
 end
 
 -- 从完整串拆出末尾 "[候选…]" 段，返回 (候选段, 舞台字)。
