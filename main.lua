@@ -44,6 +44,13 @@ local external_sink = nil
 -- 直接由它绘候选（取代 vterm 自绘条）。external_widget=true 时候选走 widget，
 -- 不走 sink；显示期间屏蔽 barFollowKeyboard 对全屏框的自动 close。
 local external_widget = false
+-- 活锚点模式（推荐新宿主）：宿主只注册一个"随时可问"的矩形函数，辣条在每次
+-- 键盘显示/布局切换时重新问、自己重挂，宿主不需要任何重挂 hook。
+local anchor_provider = nil
+-- 最近一次键盘事件里的键盘实例：宿主在键盘已可见时才 registerAnchor（如
+-- en→zh 切布局）时，注册那一刻就把它显示出来——不会再有一次 setVisibility(true)
+-- 事件来触发显示。触摸选字回调也要用它的 inputbox。
+local anchor_kb = nil
 
 local function enabled()
     return G_reader_settings and G_reader_settings:nilOrTrue(ENABLED_KEY)
@@ -86,6 +93,8 @@ end
 
 local function unmountExternal()
     external_widget = false
+    -- anchor_kb 不清: 宿主在键盘已可见时重新 registerAnchor 要靠它立刻显示
+    -- (键盘隐藏时 hook 已把该实例的 visible 刷成 false, 不会误显示)。
     if not bar then return end
     guarded(function() bar:close() end)
     bar._external_rect = nil
@@ -94,6 +103,58 @@ local function unmountExternal()
     if IME then
         IME.imebar_inline_code = false
         IME.imebar_external_vmode = false
+    end
+end
+
+-- 活锚点注册：provider() -> {x,y,w,h} | nil（nil = 暂不显示）。辣条在每次
+-- 键盘显示 / 每次布局切换时重新问 provider 并自己重挂，宿主零重挂 hook。
+-- 键盘此刻已可见时（宿主在布局切换途中注册）立即显示；未装/禁用返回 false。
+local function registerAnchor(provider, kb)
+    if not installed or not enabled() or not bar then return false end
+    if type(provider) ~= "function" then return false end
+    anchor_provider = provider
+    external_widget = true
+    -- 宿主可在注册时把当前键盘实例一并传入: 首次注册常常早于任何 VirtualKeyboard
+    -- 显隐事件, anchor_kb 还没被 barFollowKeyboard 填过 —— 没 kb 就不会 show, 字条
+    -- 一直不出现。传了 kb 就立即记住并 show(键盘其实已可见)。
+    if kb then anchor_kb = kb end
+    local rect = provider()
+    if type(rect) == "table" and rect.x and rect.y and rect.w and rect.h then
+        bar._external_rect = { x = rect.x, y = rect.y, w = rect.w, h = rect.h }
+        if anchor_kb and anchor_kb.visible ~= false then
+            guarded(function() bar:show(anchor_kb) end)
+        end
+    end
+    local IME = package.loaded[ENGINE_MODULE]
+    if IME then
+        IME.imebar_inline_code = true
+        IME.imebar_external_vmode = false
+    end
+    return true
+end
+
+local function unregisterAnchor()
+    anchor_provider = nil
+    unmountExternal()
+end
+
+-- 只读查询：宿主不必再猜/复制辣条的度量公式。
+local function isEnabled()
+    return installed and enabled()
+end
+
+local function getBarHeight()
+    return bar and bar.bar_h or nil
+end
+
+-- 有效候选字号（用户设置 > 自适应默认），宿主自绘候选时用它匹配外观。
+local function getFontSize()
+    local G = rawget(_G, "G_reader_settings")
+    local saved = G and G:readSetting("imebar_font_size")
+    if type(saved) == "number" and saved >= 18 and saved <= 64 then return saved end
+    local ok, ImeBar = pcall(require, "imebar")
+    if ok and ImeBar and type(ImeBar.defaultFontSize) == "function" then
+        return ImeBar.defaultFontSize()
     end
 end
 
@@ -178,12 +239,27 @@ end
 -- 引擎也绝不会卡在过期的 inline_code 上往输入框误写拼音码。
 -- 唯一状态来源 = bar._shown（vterm 全屏框 hasRoom=false → 恒 false）。
 local function barFollowKeyboard(kb, show)
+    anchor_kb = kb -- 供 registerAnchor 立即显示 + 触摸选字用最近实例
     -- widget 本体模式（vterm）：键盘 onClose（收键盘/toggleKeyboard 重建）必须
     -- 关掉锚定 widget，否则它残留在屏幕中间/下方。unmountExternal 会复位门控并
     -- 清 _shown；展开后新 view 的 paintTo 会重新 mount 到新条带位。
-    -- show=true 不在这里 mount —— 由 vterm 拿到新几何后调 mountExternal。
+    -- 活锚点模式下 vterm 不再自己重挂：show 时重问 provider，nil 表示暂不显示。
     if external_widget then
-        if not show then unmountExternal() end
+        if anchor_provider then
+            if show then
+                local rect = anchor_provider()
+                if type(rect) == "table" and rect.x and rect.y and rect.w and rect.h then
+                    bar._external_rect = { x = rect.x, y = rect.y, w = rect.w, h = rect.h }
+                    guarded(function() bar:show(kb) end)
+                else
+                    guarded(function() bar:close() end)
+                end
+            else
+                guarded(function() bar:close() end)
+            end
+        elseif not show then
+            unmountExternal()
+        end
         return
     end
     local IME = package.loaded[ENGINE_MODULE]
@@ -413,10 +489,52 @@ do
 end
 -- vterm 等全屏终端通过 package.loaded 发现辣条并注册外部候选出口（它按路径
 -- dofile 插件 main，拿不到返回值）。用独立键名，别覆盖 require("imebar") 的 widget 模块。
+----------------------------------------------------------------------
+-- 宿主插件兼容指南（其他插件想接辣条候选条时，照这里选一种模式）
+--
+-- 一、检测（必须先做，绝不能假设辣条已装/已启用）：
+--     local api = package.loaded["imebar_api"]
+--     if type(api) ~= "table" then return end
+--  辣条被 dofile 过就会写入该表，即使未安装/被禁用——所以光看表存在不够。
+--  真正的可用性：注册函数返回 false 表示未就绪；isEnabled() 直接问是否可用的。
+--
+-- 二、三种模式，按宿主形态选一种：
+--
+--   1) sink 模式 —— setExternalSink({ setText = function(_, s) ... end })
+--      辣条把候选字符串推给宿主，宿主自己画条带。适合"全屏面板"宿主
+--      （aipanel：它有自己的 composer/action 行布局，想精确控制条带位置）。
+--      ⚠ sink 必须是带 setText 方法的 table，不是裸函数！setText("") 表示清空。
+--
+--   2) 静态挂载 —— mountExternal(kb, {x=,y=,w=,h=})
+--      辣条把自己的 ImeBar widget 画在宿主给的矩形里。矩形是一次性快照：
+--      宿主必须在键盘重建/布局切换后自己重新 mountExternal；收键盘时
+--      unmountExternal。旧宿主兼容用（vterm ≤1.5.5）。
+--
+--   3) 活锚点（推荐）—— registerAnchor(function() return {x=,y=,w=,h=} end)
+--      宿主只提供"随时可问"的矩形函数，nil = 暂不显示。辣条在每次显示、
+--      每次布局切换时重新问并自己重挂 —— 宿主不需要任何重挂 hook。
+--      键盘当前已可见时注册会立即显示。unregisterAnchor() 注销。
+--
+-- 三、只读查询：isEnabled()（已装+启用）；getBarHeight()（条带像素高）；
+--    getFontSize()（有效候选字号）。宿主自绘/算锚点时用它们，别复制公式。
+--
+-- 四、坑（踩过的）：
+--    全屏 dialog 下 placeAbove 的 hasRoom 为 false，不会画条带 —— 全屏宿主
+--      必须走 sink 或外部挂载，别指望默认行为。
+--    widget/mount 模式下切 IME 布局会 unmount，宿主不重挂就"字条消失"；
+--      嫌麻烦就用 registerAnchor（模式 3）。
+--    条带若画在"键盘正上方"，注意宿主可能还有 stop/send 等操作行，
+--      锚点应取操作行下方而非紧贴键盘物理顶边。
+----------------------------------------------------------------------
 package.loaded["imebar_api"] = {
     setExternalSink = setExternalSink,
     mountExternal = mountExternal,   -- vterm widget 本体模式：把辣条 widget 锚到 vterm 条带位
     unmountExternal = unmountExternal,
+    registerAnchor = registerAnchor,   -- 活锚点：宿主只交位置函数，辣条自己重挂
+    unregisterAnchor = unregisterAnchor,
+    isEnabled = isEnabled,             -- 只读：已装 + 已启用
+    getBarHeight = getBarHeight,       -- 只读：条带像素高（算锚点用）
+    getFontSize = getFontSize,         -- 只读：有效候选字号（自绘时匹配字体）
 }
 if not installed then
     logger.warn("imebar: install failed, native input stays")

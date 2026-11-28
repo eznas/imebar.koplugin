@@ -369,7 +369,18 @@ function ImeBar:paintTo(bb, x, y)
         -- 触发；万一超宽也绝不能丢舞台字（用户报的「前半截被裁」就是这个）。
         truncate_left = false,
     }
-    local baseline = y + math.max(0, math.floor((h - (self.ink_h or 0)) / 2)) + (self.ink_t or 0)
+    -- 顶部 2px 是细线, 文字在"细线以下"的区域里垂直居中。用**字体行盒**
+    -- (ftsize 的 height/ascender)定位基线: 行盒 = ascender + descender, 对 CJK
+    -- 和 ASCII 都稳定; 若用汉字墨高 ink_h/ink_t 居中, 中文候选看着对、ASCII 拼音串
+    -- (ascender 更矮)就会偏下(用户实测「候选字不居中」)。基线公式:
+    --   可用区中心 = text_top + text_h/2
+    --   baseline   = 中心 + (ascender - descender)/2   (行盒中心对齐可用区中心)
+    local rule_h = 2
+    local text_top = y + rule_h
+    local text_h = math.max(0, h - rule_h)
+    local line_h, asc = self.face.ftsize:getHeightAndAscender()
+    local desc = line_h - asc
+    local baseline = text_top + math.floor(text_h / 2) + math.floor((asc - desc) / 2)
     tw:paintTo(bb, x + self.text_gap, baseline - tw:getBaseline())
     tw:free()
     self._hitboxes = self:_computeHitboxes(x, y, w)
