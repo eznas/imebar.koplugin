@@ -20,6 +20,7 @@ ponytail: 对话框容器底沿正好等于键盘顶沿（inputdialog.lua:445）
 ]]
 
 local Blitbuffer = require("ffi/blitbuffer")
+local ffi = require("ffi")
 local Font = require("ui/font")
 local Geom = require("ui/geometry")
 local RenderText = require("ui/rendertext")
@@ -151,12 +152,10 @@ end
 function ImeBar:invalidate()
     if not self._shown then return end
     -- 重绘本条 + 让上方键盘/对话框连带重绘（uimanager.lua:1232-1257）
-    -- ⚠ 波形分环境：系统输入页保持 fast(A2 单色瞬刷, 0.6.1-beta 引入——用户
-    -- 定调：消除候选字快速变化导致的显示模糊)；vterm 外部锚定(_external_rect)
-    -- 下必须 ui —— vterm 对话框刷新全是 fast，条带灰阶(反锯齿/灰细线)首次
-    -- ui show 后再无 ui 刷新洗白，A2 驱不动残留灰阶 → 随机花屏(2026-11-29
-    -- 219 实测「莫名其妙」首候选花屏；fb 取证=绘制管线正确、花在面板层)。
-    UIManager:setDirty(self, self._external_rect and "ui" or "fast", self.dimen)
+    -- 全程 fast(A2)：0.6.1-beta 引入——用户定调消除候选字快速变化的显示模糊。
+    -- vterm 花屏(0.6.8 曾对锚定态改 ui 避开)的根治=0.6.9 paintTo 二值化:
+    -- 条带无灰阶后 A2 无损, 不再需要 ui 慢刷(用户反馈 ui 比系统页慢一倍)。
+    UIManager:setDirty(self, "fast", self.dimen)
 end
 
 -- 候选字符串（引擎 getHintChars 拆出的括号段，带方括号）。
@@ -351,6 +350,26 @@ function ImeBar:_computeHitboxes(x, y, w)
     return boxes
 end
 
+-- 条带二值化(vterm 外部锚定专用): A2(fast) 波形只驱黑白两态, 反锯齿灰阶在
+-- 面板上必然花屏(2026-11-29 219 实测); 全程改 ui 又比系统页慢一倍(用户反馈
+-- 「候选字变化反应更快」)。用户选定方案: 文字硬边化(阈值二值), A2 无损 →
+-- invalidate 全程 fast。观感=像素风。仅 8bpp 灰阶屏(Kindle/Kobo)生效。
+local uint8pt = ffi.typeof("uint8_t*")
+local function binarizeRect(bb, x, y, w, h)
+    if bb:getBytesPerPixel() ~= 1 then return end
+    for r = 0, h - 1 do
+        local row = ffi.cast(uint8pt, bb.data) + bb.stride * (y + r) + x
+        for c = 0, w - 1 do
+            local v = row[c]
+            if v < 128 then
+                row[c] = 0    -- 黑(8bpp: 0=黑, 255=白)
+            elseif v > 128 then
+                row[c] = 255
+            end
+        end
+    end
+end
+
 function ImeBar:paintTo(bb, x, y)
     -- 用 dimen 的绝对坐标，不用 UIManager 传入的 window.x/y：后者在 show 时
     -- 固化，改字号(reinitFontSize 改 dimen.y/h)或 vterm resize(外部 rect 变)
@@ -386,6 +405,10 @@ function ImeBar:paintTo(bb, x, y)
     local baseline = text_top + math.floor(text_h / 2) + math.floor((asc - desc) / 2)
     tw:paintTo(bb, x + self.text_gap, baseline - tw:getBaseline())
     tw:free()
+    -- vterm 锚定: 整条二值化(含 2px 细线, LIGHT_GRAY<128 → 黑) — A2 无损前提
+    if self._external_rect then
+        binarizeRect(bb, x, y, w, h)
+    end
     self._hitboxes = self:_computeHitboxes(x, y, w)
 end
 
