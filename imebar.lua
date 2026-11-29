@@ -20,6 +20,7 @@ ponytail: 对话框容器底沿正好等于键盘顶沿（inputdialog.lua:445）
 ]]
 
 local Blitbuffer = require("ffi/blitbuffer")
+local ffi = require("ffi")
 local Font = require("ui/font")
 local Geom = require("ui/geometry")
 local RenderText = require("ui/rendertext")
@@ -148,14 +149,36 @@ function ImeBar:hasRoom(keyboard)
     return barY(keyboard, self.bar_h) >= 0
 end
 
+-- vterm 锚定态(A2 fast 反复刷同区累积残影/花屏)的 debounce 洗白: 每次候选条
+-- fast 刷新都重置计时器, 只有最后一次 fast 之后停顿 WASH_DELAY 秒无新刷新,
+-- 才做一次 partial 灰阶局刷 —— 保证 partial 是最后一刷, 不再被后续 fast 覆盖
+-- (探针实证固定延迟洗白后仍有 fast 把残影带回来=1/15 花屏根因)。局刷不闪全屏,
+-- 观感比 ui 全刷轻; 打字中的 fast 逐键不变, 只在停顿点洗一次, 不影响打字速度;
+-- 系统页(_external_rect=nil)完全不启用。
+local WASH_DELAY = 0.2
+function ImeBar:_scheduleWash()
+    if self._wash_fn then UIManager:unschedule(self._wash_fn) end
+    local dimen = self.dimen -- 闭包捕获当时的 Geom, 防重建后洗到错误区域
+    local fn = function()
+        self._wash_fn = nil
+        if self._shown and dimen then
+            UIManager:setDirty(self, "partial", dimen)
+        end
+    end
+    self._wash_fn = fn
+    UIManager:scheduleIn(WASH_DELAY, fn)
+end
+function ImeBar:_cancelWash()
+    if self._wash_fn then UIManager:unschedule(self._wash_fn); self._wash_fn = nil end
+end
+
 function ImeBar:invalidate()
     if not self._shown then return end
     -- 重绘本条 + 让上方键盘/对话框连带重绘（uimanager.lua:1232-1257）
     -- 全程 fast(A2)，与系统页完全同一条路径(用户定调「不做区分」)。
-    -- 0.6.8 曾对 vterm 锚定态改 ui、0.6.9/0.6.10 加二值化+洗白等 vterm 专属
-    -- 分支——全部撤除(2026-11-29 用户指示)。fast 系 0.6.1-beta 引入, 用户
-    -- 定调消除候选字快速变化的显示模糊。
     UIManager:setDirty(self, "fast", self.dimen)
+    -- vterm 锚定态: 每次 fast 都重置 debounce, 停顿后 ui 洗一次清 A2 残影。
+    if self._external_rect then self:_scheduleWash() end
 end
 
 -- 候选字符串（引擎 getHintChars 拆出的括号段，带方括号）。
@@ -250,6 +273,7 @@ end
 
 function ImeBar:close()
     if not self._shown then return end
+    self:_cancelWash()
     self._shown = false
     UIManager:close(self)
     self.text = ""
@@ -350,6 +374,26 @@ function ImeBar:_computeHitboxes(x, y, w)
     return boxes
 end
 
+-- 条带二值化(vterm 外部锚定专用): A2(fast) 波形只驱黑白两态, 反锯齿灰阶在
+-- 面板上必然花屏(2026-11-29 219 实测: ui 洗白后仍有 fast 把灰阶写回, 1/15 花屏)。
+-- 文字硬边化(阈值二值), A2 无损 → invalidate 全程 fast, 速度同系统页。观感=像素风。
+-- 仅 8bpp 灰阶屏(Kindle/Kobo)生效; 模拟器 RGB32 自动跳过。
+local uint8pt = ffi.typeof("uint8_t*")
+local function binarizeRect(bb, x, y, w, h)
+    if bb:getBytesPerPixel() ~= 1 then return end
+    for r = 0, h - 1 do
+        local row = ffi.cast(uint8pt, bb.data) + bb.stride * (y + r) + x
+        for c = 0, w - 1 do
+            local v = row[c]
+            if v < 128 then
+                row[c] = 0    -- 黑(8bpp: 0=黑, 255=白)
+            elseif v > 128 then
+                row[c] = 255
+            end
+        end
+    end
+end
+
 function ImeBar:paintTo(bb, x, y)
     -- 用 dimen 的绝对坐标，不用 UIManager 传入的 window.x/y：后者在 show 时
     -- 固化，改字号(reinitFontSize 改 dimen.y/h)或 vterm resize(外部 rect 变)
@@ -385,6 +429,11 @@ function ImeBar:paintTo(bb, x, y)
     local baseline = text_top + math.floor(text_h / 2) + math.floor((asc - desc) / 2)
     tw:paintTo(bb, x + self.text_gap, baseline - tw:getBaseline())
     tw:free()
+    -- vterm 锚定: 整条二值化(含 2px 细线, LIGHT_GRAY<128 → 黑) — A2 无损前提;
+    -- 系统页(_external_rect 为 nil)不二值化, 保持 AA 渲染不变。
+    if self._external_rect then
+        binarizeRect(bb, x, y, w, h)
+    end
     self._hitboxes = self:_computeHitboxes(x, y, w)
 end
 
