@@ -408,6 +408,17 @@ function ImeBar:paintTo(bb, x, y)
     -- vterm 锚定: 整条二值化(含 2px 细线, LIGHT_GRAY<128 → 黑) — A2 无损前提
     if self._external_rect then
         binarizeRect(bb, x, y, w, h)
+        -- 挂载后一次性 ui 洗白: A2 只擅长黑白翻转、驱不动任意灰阶, 挂载前
+        -- 面板上的旧灰阶(上一会话 AA 文字/细线)会残留若干次刷新(用户实测
+        -- 偶尔局部花屏)。ui 刷一次建立纯黑白基线后 A2 即可稳定维持。
+        if not self._vt_washed then
+            self._vt_washed = true
+            UIManager:scheduleIn(0.5, function()
+                if self._external_rect and self.dimen then
+                    UIManager:setDirty(self, "ui", self.dimen)
+                end
+            end)
+        end
     end
     self._hitboxes = self:_computeHitboxes(x, y, w)
 end
