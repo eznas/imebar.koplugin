@@ -151,9 +151,11 @@ end
 function ImeBar:invalidate()
     if not self._shown then return end
     -- 重绘本条 + 让上方键盘/对话框连带重绘（uimanager.lua:1232-1257）
-    -- beta(0.6.1-beta)：临时改 fast(DU/A2 单色瞬刷)测显示速度。代价：灰细线/
-    -- 灰提示字会丢灰阶；测完按观感决定是否回 ui。
-    UIManager:setDirty(self, "fast", self.dimen)
+    -- 0.6.1-beta 曾临时改 fast(DU/A2 单色瞬刷)测显示速度，一直没回——
+    -- A2 只有黑白两级，CJK 反锯齿灰阶在局部刷新下花屏(2026-11-29 219 实测
+    -- 「莫名其妙」首候选随机花屏; fb 取证=绘制管线正确、花屏在面板刷新层)。
+    -- 按当时注释的预定回 ui。
+    UIManager:setDirty(self, "ui", self.dimen)
 end
 
 -- 候选字符串（引擎 getHintChars 拆出的括号段，带方括号）。
