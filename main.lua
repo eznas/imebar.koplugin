@@ -99,7 +99,6 @@ local function unmountExternal()
     guarded(function() bar:close() end)
     bar._external_rect = nil
     bar._external_face = nil
-    bar._vt_washed = nil -- 重新锚定时 ui 洗白标志复位(新面板状态重建基线)
     local IME = package.loaded[ENGINE_MODULE]
     if IME then
         IME.imebar_inline_code = false
